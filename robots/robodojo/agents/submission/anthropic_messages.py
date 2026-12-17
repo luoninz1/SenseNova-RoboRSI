@@ -21,6 +21,59 @@ PREFIX_DOCS='https://platform.claude.com/docs/en/build-with-claude/preserved-thi
 BINDING_BETA='thinking-binding-controls-2026-08-01'
 STATE_FORMAT='fable_native_transport_state_v3'
 HISTORY_CACHE_POLICY='rolling_user_history_ephemeral_v1'
+# Claude model support beyond the frozen Fable route labels (Mind2Act integration).
+# ROBORSI_CODEX_MODEL may also name a plain Claude model id as served by an Anthropic-compatible
+# endpoint (e.g. a local proxy). Plain ids use a single route: the id itself. The Fable labels keep
+# their original two-route behaviour. Further plain ids can be allowed with ROBORSI_CLAUDE_MODELS
+# (comma-separated); nothing outside this allow-list is accepted.
+MODEL_ENV='ROBORSI_CODEX_MODEL'
+PLAIN_CLAUDE_MODELS=('claude-haiku-5-5','claude-fable-5-2')
+EXTRA_MODELS_ENV='ROBORSI_CLAUDE_MODELS'
+BETA_ENV='ROBORSI_MESSAGES_BETA'
+_PLAIN_ID=re.compile(r'claude-[a-z0-9][a-z0-9.-]*')
+
+def supported_models():
+ """Every model id this transport accepts: the Fable route labels and the plain Claude ids."""
+ extra=tuple(m.strip()for m in os.environ.get(EXTRA_MODELS_ENV,'').split(',')if m.strip())
+ for m in extra:
+  if not _PLAIN_ID.fullmatch(m):raise ValueError(EXTRA_MODELS_ENV+' must list plain claude-* model ids')
+ return ROUTE_MODELS+PLAIN_CLAUDE_MODELS+extra
+
+def active_model():
+ """The configured model if it is a supported Claude id, else the canonical Fable label."""
+ value=os.environ.get(MODEL_ENV,'').strip()
+ return value if value in supported_models() else MODEL
+
+def route_models(model):
+ """Routes for one model: the two Fable labels for the Fable route, else the plain id alone."""
+ return ROUTE_MODELS if model in ROUTE_MODELS else (model,)
+
+def response_model_ok(requested,returned):
+ """A reply must name the requested model (Fable labels may also answer as claude-fable-5-2;
+ plain ids may answer with a dated snapshot id, e.g. claude-haiku-5-5-20261001)."""
+ if requested in ROUTE_MODELS:return returned in(requested,'claude-fable-5-2')
+ return isinstance(returned,str)and re.fullmatch(re.escape(requested)+r'(-\d{8})?',returned)is not None
+
+_COMBINATORS=('oneOf','anyOf','allOf')
+
+def provider_tool(tool):
+ """The public Messages API rejects top-level oneOf/anyOf/allOf in a tool's input_schema. For plain
+ Claude ids, move such a constraint out of the schema and state it in the description; the original
+ schema still validates every returned call locally (turn_output_retry.output_error)."""
+ schema=tool.get('input_schema')
+ if not isinstance(schema,dict)or not any(k in schema for k in _COMBINATORS):return tool
+ schema=deepcopy(schema);moved={k:schema.pop(k)for k in _COMBINATORS if k in schema}
+ note='Argument constraint (JSON Schema, enforced on every call): '+json.dumps(moved,separators=(',',':'))
+ return dict(tool,input_schema=schema,description=(tool.get('description')or'').rstrip()+'\n\n'+note)
+
+def beta_header(model=MODEL):
+ """anthropic-beta value: the thinking-binding beta for the Fable route labels, none for plain
+ Claude ids (a public endpoint may not know it). ROBORSI_MESSAGES_BETA overrides both; an empty
+ value omits the header."""
+ value=os.environ.get(BETA_ENV)
+ if value is not None:return value.strip()
+ return BINDING_BETA if model in ROUTE_MODELS else ''
+
 
 def _without_cache_control(value):
  if isinstance(value,dict):return {k:_without_cache_control(v)for k,v in value.items()if k!='cache_control'}
@@ -169,11 +222,11 @@ def audit_prefix(native,ledger):
 
 def session_binding(owner):
  p=Path(owner.case).parent/'episode-owner.json'
- if not p.is_file():return dict(model=MODEL,fixture_or_unbound_runtime=str(Path(owner.case).resolve()))
+ if not p.is_file():return dict(model=active_model(),fixture_or_unbound_runtime=str(Path(owner.case).resolve()))
  value=json.loads(p.read_bytes());identity=value.get('identity')or{}
  episode=value.get('trajectory_id')or value.get('episode_id')
  if not episode:raise ValueError('Native owner has no episode identity')
- return dict(model=MODEL,episode_id=episode,task=identity.get('task'),eval_seed=identity.get('eval_seed'),layout=identity.get('layout'))
+ return dict(model=active_model(),episode_id=episode,task=identity.get('task'),eval_seed=identity.get('eval_seed'),layout=identity.get('layout'))
 
 def load_state(owner,directory,sources=(),journal=None):
  """Only explicit, hash-pinned state from the same native episode may migrate."""
@@ -249,7 +302,7 @@ def content(parts):
  return out
 
 def request_to_messages(raw,ledger,registry=()):
- assert raw['model']==MODEL and raw.get('reasoning',{}).get('effort')=='xhigh'
+ assert raw['model']in supported_models()and raw.get('reasoning',{}).get('effort')=='xhigh'
  assert not raw.get('previous_response_id'),'Full explicit history required'
  items=raw.get('input',[])
  if isinstance(items,str):items=[dict(role='user',content=items)]
@@ -296,12 +349,13 @@ def request_to_messages(raw,ledger,registry=()):
   raise ValueError('Unmapped causal input: '+str(kind))
  if not messages or messages[-1]['role']!='user':raise ValueError('Fable requires a final user/tool-result turn; assistant prefill is unsupported')
  native_tools=[dict(name=x['wire_name'],description=x['description'],input_schema=x['parameters'])for x in active]
+ if raw['model']not in ROUTE_MODELS:native_tools=[provider_tool(t)for t in native_tools]
  # Stable native cache prefix; no prompt edits and no rewritten conversation.
  if system:system[-1]['cache_control']=dict(type='ephemeral')
  if native_tools:native_tools[-1]['cache_control']=dict(type='ephemeral')
  cap=raw.get('max_output_tokens')or NATIVE_OUTPUT_LIMIT
  assert type(cap)is int and cap>0
- payload=dict(model=MODEL,output_config=dict(effort='xhigh'),thinking=dict(type='adaptive',display='summarized'),max_tokens=cap,messages=messages,stream=False)
+ payload=dict(model=raw['model'],output_config=dict(effort='xhigh'),thinking=dict(type='adaptive',display='summarized'),max_tokens=cap,messages=messages,stream=False)
  if system:payload['system']=system
  if native_tools:payload.update(tools=native_tools,tool_choice=(dict(type='none')if request_kind(raw)=='compaction'else dict(type='auto',disable_parallel_tool_use=True)))
  for key in ['temperature','top_p','top_k']:
@@ -312,7 +366,8 @@ def request_to_messages(raw,ledger,registry=()):
 def normalize_response(native,specs,ledger,wire_response_sha256,native_request=None):
  if native.get('type')=='error' or native.get('error'):return native,[]
  requested=(native_request or{}).get('model',MODEL)
- if requested not in ROUTE_MODELS or native.get('model')not in(requested,'claude-fable-5-2'):raise ValueError('Provider returned a different or missing model identity')
+ canonical=MODEL if requested in ROUTE_MODELS else requested
+ if requested not in supported_models()or not response_model_ok(requested,native.get('model')):raise ValueError('Provider returned a different or missing model identity')
  rid=native['id'];out=[];summaries=[];byname={x['wire_name']:x for x in specs}
  for index,block in enumerate(native['content']):
   iid=rid+'_'+str(index);kind=block['type']
@@ -346,8 +401,8 @@ def normalize_response(native,specs,ledger,wire_response_sha256,native_request=N
  usage=normalized_native_usage(native.get('usage'))
  stop=native.get('stop_reason');status='incomplete'if stop=='max_tokens'else'completed'if stop in ['end_turn','tool_use','stop_sequence']else'failed'
  error=None if status!='failed'else dict(type='content_policy_violation'if stop=='refusal'else'anthropic_stop_reason',message=str(stop))
- metadata=dict(native_stop_reason=stop,provider_input_transformations=deepcopy(native.get('input_transformations',[])),canonical_model=MODEL,native_request_model=requested,native_response_model=native.get('model'))
- return dict(id=rid,object='response',created_at=int(time.time()),model=MODEL,status=status,output=out,usage=usage,error=error,incomplete_details=dict(reason='max_output_tokens')if status=='incomplete'else None,metadata=metadata),summaries
+ metadata=dict(native_stop_reason=stop,provider_input_transformations=deepcopy(native.get('input_transformations',[])),canonical_model=canonical,native_request_model=requested,native_response_model=native.get('model'))
+ return dict(id=rid,object='response',created_at=int(time.time()),model=canonical,status=status,output=out,usage=usage,error=error,incomplete_details=dict(reason='max_output_tokens')if status=='incomplete'else None,metadata=metadata),summaries
 
 def retain_training_summaries(owner,stem,native_request,native_body,projected,summaries,status):
  """Keep provider summaries as referenced source attachments, never as raw think."""
@@ -357,7 +412,7 @@ def retain_training_summaries(owner,stem,native_request,native_body,projected,su
  journal=getattr(getattr(owner,'training_store',None),'journal',None)
  request_id=int(stem);owner_path=Path(owner.case).parent/'episode-owner.json'
  identity=dict(path=str(owner_path),sha256=sha(owner_path.read_bytes()))if owner_path.exists()else None
- value=dict(format='anthropic_provider_summary_source_v1',request_id=request_id,wire_model=native_request['model'],canonical_model=MODEL,effort='xhigh',thinking_display='summarized',HTTP_status=status,episode_owner=identity,native_request_sha256=sha(encoded(native_request)),native_response_sha256=sha(native_body),projected_response_sha256=sha(projected),summaries=summaries,summary_absent_reason=None if summaries else 'provider_no_thinking_block'if 200<=status<300 else 'native_HTTP_error',source='actual_provider_response',signature_preserved_opaque=True)
+ value=dict(format='anthropic_provider_summary_source_v1',request_id=request_id,wire_model=native_request['model'],canonical_model=active_model(),effort='xhigh',thinking_display='summarized',HTTP_status=status,episode_owner=identity,native_request_sha256=sha(encoded(native_request)),native_response_sha256=sha(native_body),projected_response_sha256=sha(projected),summaries=summaries,summary_absent_reason=None if summaries else 'provider_no_thinking_block'if 200<=status<300 else 'native_HTTP_error',source='actual_provider_response',signature_preserved_opaque=True)
  try:value['returned_model']=json.loads(native_body).get('model')
  except (ValueError,AttributeError):value['returned_model']=None
  try:value['provider_input_transformations']=json.loads(native_body).get('input_transformations',[])
@@ -366,7 +421,7 @@ def retain_training_summaries(owner,stem,native_request,native_body,projected,su
  if journal is not None:
   journal.append('provider_summary',value);return
  directory.mkdir(exist_ok=True)
- manifest=directory/'manifest.json';index=json.loads(manifest.read_bytes())if manifest.exists()else dict(format='anthropic_provider_summary_manifest_v1',model=MODEL,thinking_display='summarized',files={})
+ manifest=directory/'manifest.json';index=json.loads(manifest.read_bytes())if manifest.exists()else dict(format='anthropic_provider_summary_manifest_v1',model=active_model(),thinking_display='summarized',files={})
  path=directory/(stem+'.json');save(path,value);index['files'][path.name]=dict(sha256=sha(path.read_bytes()),request_id=request_id,summary_blocks=len(summaries),native_response_sha256=value['native_response_sha256']);save(manifest,index)
 
 
@@ -394,8 +449,9 @@ class AnthropicMessagesTransport:
   self.state_sources=tuple(state_sources)
   self.prefix_policy=prefix_mismatch_behavior
   self.deadline=request_deadline_seconds
-  routes=json.loads(os.environ.get('ROBORSI_FABLE_ROUTE_MODELS',json.dumps(ROUTE_MODELS)))
-  if not isinstance(routes,list)or not routes or any(r not in ROUTE_MODELS for r in routes)or len(set(routes))!=len(routes):
+  allowed=route_models(active_model())
+  routes=json.loads(os.environ.get('ROBORSI_FABLE_ROUTE_MODELS',json.dumps(list(allowed))))
+  if not isinstance(routes,list)or not routes or any(r not in allowed for r in routes)or len(set(routes))!=len(routes):
    raise ValueError('Fable routes must explicitly name only the authorized aliases')
   self.routes=tuple(routes)
   self.max_attempts=ROUTE_ATTEMPT_LIMIT*len(self.routes)
@@ -416,7 +472,7 @@ class AnthropicMessagesTransport:
   target=httpx.URL(url)
   if method!='POST' or not target.path.endswith('/responses') or target.query:
    raise ValueError('Native Messages transport requires the configured Responses endpoint without query')
-  if owner.model!=MODEL:
+  if owner.model not in supported_models():
    raise ValueError('Native Messages transport received another model')
   raw=json.loads(kw['content'])
   await operator_pause_boundary(owner,sha(encoded(raw)))
@@ -440,7 +496,9 @@ class AnthropicMessagesTransport:
   if state.get('credential_binding_sha256',fingerprint)!=fingerprint:
    raise ValueError('Native thinking continuity requires the same credential')
   state['credential_binding_sha256']=fingerprint
-  headers.extend([(b'anthropic-version',b'2023-06-01'),(b'anthropic-beta',BINDING_BETA.encode())])
+  headers.append((b'anthropic-version',b'2023-06-01'))
+  beta=beta_header(active_model())
+  if beta:headers.append((b'anthropic-beta',beta.encode()))
   native,specs=request_to_messages(raw,ledger,state['tool_registry'])
   # The frozen Agent/session identity remains canonical. The actual provider
   # request and source receipts explicitly retain the selected routing alias.
@@ -478,7 +536,7 @@ class AnthropicMessagesTransport:
   started=time.time();native_target=target.copy_with(path=target.path[:-len('/responses')]+'/messages')
   attempts[selected]=attempts.get(selected,0)+1
   persist(directory/'transport-state.json',state)
-  intent=dict(started_at=started,wire_model=selected,canonical_model=MODEL,authorized_route_models=list(routes),logical_request_sha256=request_sha256,request_kind=request_kind(raw),native_request_sha256=sha(wire),
+  intent=dict(started_at=started,wire_model=selected,canonical_model=active_model(),authorized_route_models=list(routes),logical_request_sha256=request_sha256,request_kind=request_kind(raw),native_request_sha256=sha(wire),
               history_cache=history_cache_metadata(native),
               hard_deadline_seconds=self.deadline,credential_headers_persisted=False,
               route_attempt=attempts[selected],route_attempt_limit=ROUTE_ATTEMPT_LIMIT,route_attempts_total=sum(attempts.values()),

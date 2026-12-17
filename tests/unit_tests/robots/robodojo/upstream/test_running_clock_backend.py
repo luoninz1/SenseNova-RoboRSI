@@ -83,7 +83,9 @@ def test_fixed_latency_inserts_contiguous_holds(reference, robot, tmp_path):
         first = observation()["state"]
         assert seen[0].action["left_arm_joint_state"] == [float(v) for v in first["left_arm_joint_state"]]
         assert seen[-1].action == JOINT
-        assert reply["observation"]["control_step"] == 6 and backend.control_step == 6
+        assert backend.control_step == 6                       # native steps, holds included
+        assert reply["observation"]["control_step"] == 1        # what the host and the agent count
+        assert reply["observation"]["steps_remaining"] == 200 - 6
 
         set_gap(backend, 5.0)                                            # next decision
         _, seen = run_step(backend, JOINT)
@@ -147,14 +149,19 @@ def test_vla_mode_charges_all_three_intervals(reference, robot, tmp_path, monkey
         reply, seen = run_request(backend, op="vla_propose", subgoal="pick")
         assert [p.hold for p in seen] == [True, True]           # spent BEFORE the VLA looks
         assert reply["seen_step"] == 2                          # so the VLA saw a fresh scene
+        # The pinned host must not notice: its control step and the env counter stay at 0, or it
+        # would reject the proposal as stale.
+        assert backend.agent_step == 0 and backend._adapter.env.take_action_cnt == [0]
         set_gap(backend, 5.0)                                   # the agent reviews the proposal
-        _, seen = run_step(backend, JOINT)
+        reply, seen = run_step(backend, JOINT)
         assert [p.hold for p in seen] == [True] * 7 + [False]   # review (2) + VLA inference (5)
+        assert reply["observation"]["control_step"] == 1 and backend.control_step == 10
+        assert reply["observation"]["steps_remaining"] == 200 - 10   # the budget is the true one
         for _ in range(3):                                      # the rest of the accepted chunk
             set_gap(backend, 0.01)
             _, seen = run_step(backend, JOINT)
             assert [p.hold for p in seen] == [False]            # a chunk is charged once
-        assert backend.control_step == 2 + 7 + 1 + 3
+        assert backend.control_step == 2 + 7 + 1 + 3 and backend.agent_step == 4
         first, second = backend.charges[0], backend.charges[1]
         assert (first["op"], first["decisions"], first["hold_steps_executed"]) == ("vla_propose", 1, 2)
         assert (second["op"], second["vla_calls"], second["hold_steps_executed"]) == ("step", 1, 7)

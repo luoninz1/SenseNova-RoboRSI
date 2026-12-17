@@ -226,7 +226,11 @@ def validate_skillpack(policy_dir: Path = POLICY_DIR, task_name: str | None = No
         path = root/relative_artifact_path(name, "skillpack resource")
         if path.is_symlink() or sha256_file(path) != expected:
             raise ValueError("Shared skillpack resource differs: "+name)
-    tasks = json.loads((root/"task_catalog.json").read_text())["tasks"]
+    try:
+        from .task_catalog import load_task_catalog
+    except ImportError:
+        from task_catalog import load_task_catalog
+    tasks = load_task_catalog(root)["tasks"]
     if task_name is not None and task_name not in tasks:
         raise ValueError("Unknown public RoboDojo task: "+task_name)
     return {"shared_files_verified": len(frozen), "task_count": len(tasks),

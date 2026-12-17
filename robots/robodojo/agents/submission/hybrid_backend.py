@@ -300,6 +300,10 @@ class HybridBackend:
         self._think_since: float | None = None   # when the last reply was handed to the agent
         self._owed = {"think_s": 0.0, "decisions": 0, "vla_s": 0.0, "vla_calls": 0}
         self.charges: list[dict] = []            # one row per charge, for the episode log
+        # Hold steps executed by the clock. The pinned host numbers its observations, proposals
+        # and stored VLA steps by "control step" and rejects anything that is not contiguous, so
+        # the step count it sees leaves these out; the native side always uses the true count.
+        self._clock_hold_steps = 0
         self._clock = (
             RunningClock(
                 clock_config,
@@ -415,7 +419,7 @@ class HybridBackend:
 
             @property
             def take_action_cnt(self):
-                return [owner._step]
+                return [owner.agent_step]
 
             @staticmethod
             def get_obs():
@@ -504,7 +508,9 @@ class HybridBackend:
                     "instruction": raw["instruction"],
                     "state": {k: v.tolist() for k, v in raw["state"].items()},
                     "cameras": pictures,
-                    "control_step": owner._step,
+                    # the agent's own step count; clock hold steps are not in it, but they do
+                    # use up the budget, which steps_remaining reports truthfully
+                    "control_step": owner.agent_step,
                     "control_frequency_hz": raw["additional_info"]["frequency"],
                     "step_limit": step_limit,
                     "steps_remaining": max(0, step_limit - owner._step),
@@ -573,7 +579,13 @@ class HybridBackend:
 
     @property
     def control_step(self) -> int:
+        """Native control steps executed so far, clock hold steps included."""
         return self._step
+
+    @property
+    def agent_step(self) -> int:
+        """Steps the agent itself commanded: what the pinned host sees as its control step."""
+        return self._step - self._clock_hold_steps
 
     def request(self, **request):
         if self._closed:
@@ -589,6 +601,7 @@ class HybridBackend:
                 raise ValueError("Reset the public hybrid bridge before requesting tools")
             if op == "vla_propose":
                 # The VLA reads the live cameras, so the agent's thinking so far is spent first.
+                # (The host still sees the same control step: hold steps are not counted in it.)
                 self._charge_clock(op)
                 started = time.monotonic()
                 try:
@@ -670,6 +683,7 @@ class HybridBackend:
         return {
             "mode": clock.config.mode,
             "simulated_time_s": round(self._step * clock.control_period_s, 3),
+            "native_control_step": self._step,
             "last_decision_charged_s": round(clock.last_charge_s, 3),
             "hold_steps_so_far": clock.hold_steps,
             "notice": (
@@ -723,7 +737,9 @@ class HybridBackend:
         pending._event.wait()
         if pending._error is not None:
             raise pending._error
-        if not hold:
+        if hold:
+            self._clock_hold_steps += 1
+        else:
             self._last_command = copy.deepcopy(action)
 
     def _submit_finish(self) -> None:

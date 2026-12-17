@@ -7,6 +7,11 @@ from copy import deepcopy
 import hashlib
 import json
 
+try:
+    from .anthropic_messages import supported_models
+except ImportError:
+    from anthropic_messages import supported_models
+
 MODEL = 'claude-fable-5-2/anthropic_S/sfp'
 DEFAULT_PROMPT_SHA256 = 'ab0c334d4faca17e3afbb9b16967c1b2fdcc7242a9a0880af57949fa236d6d07'
 
@@ -20,8 +25,8 @@ class FableCliPrefixProfile:
         return getattr(self.profile, name)
 
     def _actor_transform(self, request):
-        if request.get('model') != MODEL:
-            raise ValueError('Fable prefix adapter received another model')
+        if request.get('model') not in supported_models():
+            raise ValueError('Claude prefix adapter received an unsupported model')
         items = request.get('input')
         if not isinstance(items, list):
             raise ValueError('Explicit history required')
@@ -73,7 +78,7 @@ class FableCliPrefixProfile:
             raise ValueError('Fable compaction metadata shape differs')
         if c.get('implementation') != 'responses' or c.get('trigger') != 'auto' or c.get('reason') != 'context_limit':
             raise ValueError('Unverified Fable compaction request kind')
-        if request.get('model') != MODEL or not isinstance(request.get('instructions'), str) or request['instructions'].strip() != self.profile.core:
+        if request.get('model') not in supported_models() or not isinstance(request.get('instructions'), str) or request['instructions'].strip() != self.profile.core:
             raise ValueError('Fable compaction model/core differs')
         if request.get('tools') != []:
             raise ValueError('Fable automatic compaction must be tool-free')

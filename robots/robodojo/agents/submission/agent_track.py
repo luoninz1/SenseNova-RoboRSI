@@ -348,8 +348,9 @@ def _sha(path):
 
 def load_profile(policy_dir, task, owner, *, vla_backend):
     from .execution_profile import _hash, _tool_availability, runtime_modules
+    from .task_catalog import load_task_catalog
     root=Path(policy_dir).resolve()
-    index=json.loads((root/"skillpack/task_catalog.json").read_text())
+    index=load_task_catalog(root/"skillpack")
     if task not in index["tasks"]:
         raise ValueError("Unknown public RoboDojo task")
     runtime=runtime_modules(root)

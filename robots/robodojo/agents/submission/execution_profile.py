@@ -89,7 +89,8 @@ def prepare_skillpack_context(policy_dir, task, episode_dir, *, native_identity=
     workspace = root/"prepared-skills"
     workspace.mkdir(exist_ok=True)
     receipt = profile.stage_live_workspace(workspace, owner=root)
-    index = json.loads((Path(policy_dir)/"skillpack/task_catalog.json").read_text())
+    from .task_catalog import load_task_catalog
+    index = load_task_catalog(Path(policy_dir)/"skillpack")
     return SimpleNamespace(workspace=workspace, source_identity={
         "skill_library_mode": skill_library_mode,
         "format": "roborsi_general_skills_v1", "mapping": index["tasks"][task],
@@ -326,10 +327,10 @@ def start_capture(profile, run, model_cfg):
         upstream = cci.base_url
         profile = CciPromptProfile(profile)
     elif provider_kind == "anthropic_messages":
-        from .anthropic_messages import AnthropicMessagesTransport, MODEL
+        from .anthropic_messages import AnthropicMessagesTransport, supported_models
         from .fable_profile import FableCliPrefixProfile
-        if resolve_model() != MODEL or model_cfg.get('reasoning_effort', 'xhigh') != 'xhigh':
-            raise ValueError('Fable Native Messages requires its explicit model and xhigh profile')
+        if resolve_model() not in supported_models() or model_cfg.get('reasoning_effort', 'xhigh') != 'xhigh':
+            raise ValueError('Native Messages requires a supported Claude model and the xhigh profile')
         profile = FableCliPrefixProfile(profile)
         native_messages_transport = AnthropicMessagesTransport(
             state_sources=model_cfg.get('native_messages_state_sources', ()),
