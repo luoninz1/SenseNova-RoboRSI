@@ -538,6 +538,7 @@ class Model(ModelTemplate):
             vla_session_id=self._episode_id
             if self.model_cfg.get("vla_backend") == "simate_beta" else None,
             eef_execution_backend=cfg["options"].get("eef_execution_backend", "legacy_dls"),
+            clock=self.model_cfg.get("clock"),
         )
         agent = self._agent_config.create_agent(case)
         context = HybridRunContext(

@@ -227,6 +227,7 @@ class PendingJointAction:
     step_index: int
     action: dict[str, list[float]]
     kind: str = "joint"
+    hold: bool = False  # a running-clock hold step, not an agent decision
     _event: threading.Event = field(default_factory=threading.Event, repr=False)
     _delivered: bool = field(default=False, repr=False)
     _error: BaseException | None = field(default=None, repr=False)
@@ -250,6 +251,7 @@ class HybridBackend:
         replay: dict | None = None,
         vla_session_id: str | None = None,
         eef_execution_backend: str = "legacy_dls",
+        clock: dict | None = None,
     ):
         import json
 
@@ -276,6 +278,19 @@ class HybridBackend:
         self._pending: PendingJointAction | None = None
         self._connection = None
         self._last_execution = None
+        # Running clock (optional): thinking time between requests is charged as hold steps.
+        from .running_clock import ClockConfig, RunningClock
+        clock_config = ClockConfig.from_dict(clock)
+        self._last_command: dict | None = None
+        self._clock = (
+            RunningClock(
+                clock_config,
+                control_period_s=1.0 / float(initial_observation["additional_info"]["frequency"]),
+                log_path=self.directory / "clock.jsonl",
+            )
+            if clock_config.enabled
+            else None
+        )
         _verify(Path(metadata_path), expected_metadata_sha256)
         metadata = json.loads(Path(metadata_path).read_text())
         if metadata.get("schema_version") != 1 or metadata.get("robot") != "arx_x5":
@@ -476,6 +491,8 @@ class HybridBackend:
                     "step_limit": step_limit,
                     "steps_remaining": max(0, step_limit - owner._step),
                 }
+                if owner._clock is not None and owner._clock.config.inform_agent:
+                    observation["running_clock"] = owner._clock_notice()
                 from .spatial_observation import stage as stage_calibration
                 spatial = stage_calibration(raw["additional_info"].get("spatial_calibration"),
                                             self.observation_dir, self.frame, step=owner._step)
@@ -546,19 +563,74 @@ class HybridBackend:
         op = request.pop("op", None)
         if not self.vla_enabled and op in {"vla_propose", "vla_review"}:
             raise self.reference.InvalidAction("VLA is disabled in this TCP-only episode")
-        if op == "reset":
-            return self._adapter.reset(**request)
-        if not self._reset:
-            raise ValueError("Reset the public hybrid bridge before requesting tools")
-        if op == "vla_propose":
-            return self._adapter.vla_propose(**request)
-        if op == "step":
-            return self._adapter.step(**request)
-        if op == "finish":
-            return self._adapter.finish(**request)
-        raise ValueError("Unsupported hybrid backend operation")
+        try:
+            if op == "reset":
+                return self._adapter.reset(**request)
+            if not self._reset:
+                raise ValueError("Reset the public hybrid bridge before requesting tools")
+            if op == "vla_propose":
+                return self._adapter.vla_propose(**request)
+            if op == "step":
+                if self._charge_clock(op) and self._terminated:
+                    # The episode ended while the agent was thinking: report that
+                    # state instead of executing an action that can no longer run.
+                    return self._adapter._transition()
+                return self._adapter.step(**request)
+            if op == "finish":
+                return self._adapter.finish(**request)
+            raise ValueError("Unsupported hybrid backend operation")
+        finally:
+            if self._clock is not None:
+                self._clock.mark_ready()
 
-    def _submit_joint(self, action: dict) -> None:
+    def _hold_action(self) -> dict:
+        """Repeat the last commanded targets; before any command, the measured state."""
+        if self._last_command is not None:
+            return copy.deepcopy(self._last_command)
+        state = self._latest["state"]
+        return {
+            name: [min(1.0, max(0.0, float(v))) for v in state[name]]
+            if size == 1
+            else [float(v) for v in state[name]]
+            for name, size in _JOINT_CHANNELS
+        }
+
+    def _charge_clock(self, op: str) -> int:
+        """Spend the thinking time since the last reply as hold steps. Returns steps executed."""
+        if self._clock is None:
+            return 0
+        owed = self._clock.due(op=op)
+        if not owed:
+            return 0
+        before, executed = self._step, 0
+        hold = self._hold_action()
+        for _ in range(owed):
+            if self._closed or self._terminated or self._step >= self.step_limit:
+                break
+            self._submit_joint(copy.deepcopy(hold), hold=True)
+            executed += 1
+        self._clock.record(executed=executed, step_before=before, step_after=self._step)
+        return executed
+
+    def _clock_notice(self) -> dict:
+        clock = self._clock
+        return {
+            "mode": clock.config.mode,
+            "simulated_time_s": round(self._step * clock.control_period_s, 3),
+            "last_decision_charged_s": round(clock.last_charge_s, 3),
+            "hold_steps_so_far": clock.hold_steps,
+            "notice": (
+                "The world keeps running while you think. Time spent deciding is charged as "
+                "control steps in which the robot holds its last target, so moving objects "
+                "advance and the step budget shrinks before your next action executes. This "
+                "observation was captured before that delay."
+            ),
+        }
+
+    def clock_summary(self) -> dict | None:
+        return None if self._clock is None else self._clock.summary()
+
+    def _submit_joint(self, action: dict, *, hold: bool = False) -> None:
         if not isinstance(action, dict) or set(action) != {
             name for name, _ in _JOINT_CHANNELS
         }:
@@ -592,11 +664,14 @@ class HybridBackend:
             pending = PendingJointAction(
                 self._serial, self._step, copy.deepcopy(action)
             )
+            pending.hold = hold
             self._pending = pending
             self._actions.put(pending)
         pending._event.wait()
         if pending._error is not None:
             raise pending._error
+        if not hold:
+            self._last_command = copy.deepcopy(action)
 
     def _submit_finish(self) -> None:
         """Ask the native deploy owner to finalize; spend no control step."""
@@ -688,6 +763,13 @@ class HybridBackend:
                 applied = validate_ack(pending.request_id, self._step, pending.action,
                                        observation.get("roborsi_execution"))
                 self._last_execution = applied
+                command = (applied or {}).get("joint_command") if isinstance(applied, dict) else None
+                self._last_command = (
+                    copy.deepcopy(command)
+                    if isinstance(command, dict)
+                    and set(command) == {name for name, _ in _JOINT_CHANNELS}
+                    else None
+                )
                 with (self._adapter.record_dir/"bounded_curobo_execution.jsonl").open("a") as stream:
                     import json
                     stream.write(json.dumps(observation["roborsi_execution"], allow_nan=False)+"\n")
@@ -702,6 +784,8 @@ class HybridBackend:
             if self._closed:
                 return
             self._closed = True
+            if self._clock is not None:
+                self._clock.close()
             error = BackendClosed("Hybrid episode cancelled")
             if self._pending is not None:
                 self._pending._error = error

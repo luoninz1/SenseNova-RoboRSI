@@ -26,6 +26,7 @@ _ALLOWED = {
     "cci_request_timeout_s",
     "cci_context_window",
     "agent_exit_policy",
+    "clock",
 }
 
 
