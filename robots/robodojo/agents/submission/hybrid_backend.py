@@ -14,6 +14,7 @@ import queue
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -280,8 +281,25 @@ class HybridBackend:
         self._last_execution = None
         # Running clock (optional): thinking time between requests is charged as hold steps.
         from .running_clock import ClockConfig, RunningClock
+        clock = dict(clock or {})
+        # Options that exist only here: how the VLA's own inference time is charged.
+        #   charge_vla_inference  count VLA inference as time during which the world moves (default)
+        #   vla_latency_s         fixed mode: seconds charged per VLA call (None = the measured time)
+        self._charge_vla = clock.pop("charge_vla_inference", True)
+        self._vla_latency_s = clock.pop("vla_latency_s", None)
+        if type(self._charge_vla) is not bool:
+            raise ValueError("clock charge_vla_inference must be a boolean")
+        if self._vla_latency_s is not None and (
+            type(self._vla_latency_s) not in (int, float) or not math.isfinite(self._vla_latency_s)
+            or self._vla_latency_s < 0
+        ):
+            raise ValueError("clock vla_latency_s must be null or a finite non-negative number")
         clock_config = ClockConfig.from_dict(clock)
         self._last_command: dict | None = None
+        # Time the world should have kept moving since the last executed motion, by cause.
+        self._think_since: float | None = None   # when the last reply was handed to the agent
+        self._owed = {"think_s": 0.0, "decisions": 0, "vla_s": 0.0, "vla_calls": 0}
+        self.charges: list[dict] = []            # one row per charge, for the episode log
         self._clock = (
             RunningClock(
                 clock_config,
@@ -563,13 +581,21 @@ class HybridBackend:
         op = request.pop("op", None)
         if not self.vla_enabled and op in {"vla_propose", "vla_review"}:
             raise self.reference.InvalidAction("VLA is disabled in this TCP-only episode")
+        self._note_thinking(op)
         try:
             if op == "reset":
                 return self._adapter.reset(**request)
             if not self._reset:
                 raise ValueError("Reset the public hybrid bridge before requesting tools")
             if op == "vla_propose":
-                return self._adapter.vla_propose(**request)
+                # The VLA reads the live cameras, so the agent's thinking so far is spent first.
+                self._charge_clock(op)
+                started = time.monotonic()
+                try:
+                    return self._adapter.vla_propose(**request)
+                finally:
+                    self._owed["vla_s"] += time.monotonic() - started
+                    self._owed["vla_calls"] += 1
             if op == "step":
                 if self._charge_clock(op) and self._terminated:
                     # The episode ended while the agent was thinking: report that
@@ -577,11 +603,21 @@ class HybridBackend:
                     return self._adapter._transition()
                 return self._adapter.step(**request)
             if op == "finish":
+                self._charge_clock(op)
                 return self._adapter.finish(**request)
             raise ValueError("Unsupported hybrid backend operation")
         finally:
-            if self._clock is not None:
-                self._clock.mark_ready()
+            self._think_since = time.monotonic()
+
+    def _note_thinking(self, op: str | None) -> None:
+        """Add the agent's time since the last reply to what is owed. Called at every request."""
+        if self._clock is None or self._think_since is None or op == "reset":
+            return
+        gap = max(0.0, time.monotonic() - self._think_since)
+        self._think_since = None
+        self._owed["think_s"] += gap
+        # A long gap is a model decision; a short one is the harness issuing queued steps.
+        self._owed["decisions"] += gap >= self._clock.config.decision_gap_s
 
     def _hold_action(self) -> dict:
         """Repeat the last commanded targets; before any command, the measured state."""
@@ -596,20 +632,37 @@ class HybridBackend:
         }
 
     def _charge_clock(self, op: str) -> int:
-        """Spend the thinking time since the last reply as hold steps. Returns steps executed."""
+        """Spend what is owed (agent thinking, VLA inference) as hold steps. Returns steps executed."""
         if self._clock is None:
             return 0
-        owed = self._clock.due(op=op)
-        if not owed:
-            return 0
+        owed, config = self._owed, self._clock.config
+        self._owed = {"think_s": 0.0, "decisions": 0, "vla_s": 0.0, "vla_calls": 0}
+        if config.mode == "fixed":
+            think = config.latency_s * owed["decisions"]
+            vla = owed["vla_s"] if self._vla_latency_s is None else self._vla_latency_s * owed["vla_calls"]
+        else:                                    # scaled (paused never reaches here: no clock)
+            think = config.alpha * owed["think_s"]
+            vla = config.alpha * owed["vla_s"]
+        if not self._charge_vla:
+            vla = 0.0
+        steps = self._clock.charge(think + vla, op=op)
         before, executed = self._step, 0
-        hold = self._hold_action()
-        for _ in range(owed):
-            if self._closed or self._terminated or self._step >= self.step_limit:
-                break
-            self._submit_joint(copy.deepcopy(hold), hold=True)
-            executed += 1
-        self._clock.record(executed=executed, step_before=before, step_after=self._step)
+        if steps:
+            hold = self._hold_action()
+            for _ in range(steps):
+                if self._closed or self._terminated or self._step >= self.step_limit:
+                    break
+                self._submit_joint(copy.deepcopy(hold), hold=True)
+                executed += 1
+            self._clock.record(executed=executed, step_before=before, step_after=self._step)
+        if steps or owed["think_s"] or owed["vla_s"]:
+            self.charges.append({
+                "op": op, "step_before": before, "step_after": self._step,
+                "think_wall_s": owed["think_s"], "decisions": owed["decisions"],
+                "vla_wall_s": owed["vla_s"], "vla_calls": owed["vla_calls"],
+                "charged_think_s": think, "charged_vla_s": vla,
+                "hold_steps_owed": steps, "hold_steps_executed": executed,
+            })
         return executed
 
     def _clock_notice(self) -> dict:

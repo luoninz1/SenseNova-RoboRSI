@@ -32,10 +32,14 @@ def make(reference, robot, tmp_path, clock, step_limit=200):
 
 
 def run_step(backend, action, *, terminate_at=None):
+    return run_request(backend, terminate_at=terminate_at, op="step", action=action)
+
+
+def run_request(backend, *, terminate_at=None, **request):
     """Play the simulator side: acknowledge every queued action; return them in order."""
     seen = []
     with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(backend.request, op="step", action=action)
+        future = executor.submit(backend.request, **request)
         try:
             while not future.done():
                 try:
@@ -53,7 +57,7 @@ def run_step(backend, action, *, terminate_at=None):
 
 def set_gap(backend, seconds):
     """Pretend the agent has been thinking for ``seconds`` since the last reply."""
-    backend._clock._ready_at = time.monotonic() - seconds
+    backend._think_since = time.monotonic() - seconds
 
 
 def test_default_and_paused_add_nothing(reference, robot, tmp_path):
@@ -120,6 +124,96 @@ def test_budget_runs_out_during_thinking(reference, robot, tmp_path):
         assert reply["done"] is True and reply["observation"]["steps_remaining"] == 0
     finally:
         backend.close()
+
+
+def with_fake_vla(backend, monkeypatch, inference_s=0.0):
+    """Stand in for the VLA: the propose call takes ``inference_s`` and returns a marker."""
+    backend.vla_enabled = True
+
+    def propose(subgoal):
+        time.sleep(inference_s)
+        return {"proposal": subgoal, "seen_step": backend.control_step}
+
+    monkeypatch.setattr(backend._adapter, "vla_propose", propose)
+
+
+def test_vla_mode_charges_all_three_intervals(reference, robot, tmp_path, monkeypatch):
+    """Think -> vla_propose -> VLA infers -> think (review) -> steps: nothing is dropped."""
+    backend = make(reference, robot, tmp_path,
+                   {"mode": "fixed", "latency_s": 0.08, "vla_latency_s": 0.2})   # 2 and 5 steps
+    with_fake_vla(backend, monkeypatch)
+    try:
+        set_gap(backend, 5.0)                                   # the agent decides to ask the VLA
+        reply, seen = run_request(backend, op="vla_propose", subgoal="pick")
+        assert [p.hold for p in seen] == [True, True]           # spent BEFORE the VLA looks
+        assert reply["seen_step"] == 2                          # so the VLA saw a fresh scene
+        set_gap(backend, 5.0)                                   # the agent reviews the proposal
+        _, seen = run_step(backend, JOINT)
+        assert [p.hold for p in seen] == [True] * 7 + [False]   # review (2) + VLA inference (5)
+        for _ in range(3):                                      # the rest of the accepted chunk
+            set_gap(backend, 0.01)
+            _, seen = run_step(backend, JOINT)
+            assert [p.hold for p in seen] == [False]            # a chunk is charged once
+        assert backend.control_step == 2 + 7 + 1 + 3
+        first, second = backend.charges[0], backend.charges[1]
+        assert (first["op"], first["decisions"], first["hold_steps_executed"]) == ("vla_propose", 1, 2)
+        assert (second["op"], second["vla_calls"], second["hold_steps_executed"]) == ("step", 1, 7)
+        assert abs(second["charged_vla_s"] - 0.2) < 1e-9 and abs(second["charged_think_s"] - 0.08) < 1e-9
+    finally:
+        backend.close()
+
+
+def test_vla_inference_can_be_left_uncharged_or_measured(reference, robot, tmp_path, monkeypatch):
+    backend = make(reference, robot, tmp_path,
+                   {"mode": "fixed", "latency_s": 0.08, "charge_vla_inference": False})
+    with_fake_vla(backend, monkeypatch, inference_s=0.3)
+    try:
+        run_request(backend, op="vla_propose", subgoal="pick")
+        set_gap(backend, 5.0)
+        _, seen = run_step(backend, JOINT)
+        assert [p.hold for p in seen] == [True, True, False]    # review only
+        assert backend.charges[-1]["vla_wall_s"] >= 0.3 and backend.charges[-1]["charged_vla_s"] == 0.0
+    finally:
+        backend.close()
+
+
+def test_scaled_mode_charges_measured_vla_time(reference, robot, tmp_path, monkeypatch):
+    backend = make(reference, robot, tmp_path, {"mode": "scaled", "alpha": 1.0})
+    with_fake_vla(backend, monkeypatch, inference_s=0.2)        # 0.2 s = 5 steps at 25 Hz
+    try:
+        run_request(backend, op="vla_propose", subgoal="pick")
+        set_gap(backend, 0.0)
+        _, seen = run_step(backend, JOINT)
+        assert 5 <= sum(p.hold for p in seen) <= 7 and not seen[-1].hold
+    finally:
+        backend.close()
+
+
+def test_thinking_is_charged_before_finish(reference, robot, tmp_path):
+    backend = make(reference, robot, tmp_path, {"mode": "fixed", "latency_s": 0.08})
+    try:
+        set_gap(backend, 5.0)
+        seen = []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(backend.request, op="finish")
+            while not future.done():
+                try:
+                    pending = backend.next_action(timeout=0.05)
+                except Exception:
+                    continue
+                seen.append(pending)
+                backend.acknowledge(pending.request_id, observation(), terminated=pending.kind == "finish")
+            future.result(timeout=2)
+        assert [(p.kind, p.hold) for p in seen] == [("joint", True), ("joint", True), ("finish", False)]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("bad", [{"mode": "fixed", "vla_latency_s": -1},
+                                 {"mode": "fixed", "charge_vla_inference": "yes"}])
+def test_vla_clock_options_are_validated(reference, robot, tmp_path, bad):
+    with pytest.raises(ValueError):
+        make(reference, robot, tmp_path, bad)
 
 
 def test_vendored_clock_matches_the_source_of_truth():
